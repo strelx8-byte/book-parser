@@ -16,6 +16,15 @@ RATING_MAP = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 CURRENCY_MAP = {"$": "USD", "€": "EUR", "¥": "JPY", "£": "GBP"}
 AVAILABILITY_MAP = {"instock": True, "outofstock": False}
 
+metadata = {
+    "requested": 0,
+    "scraped": 0,
+    "skipped": 0,
+    "incomplete": 0,
+    "pages": 0,
+    "books_per_page": BOOKS_PER_PAGE,
+}
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -24,7 +33,6 @@ logging.basicConfig(
         logging.StreamHandler(),
     ],
 )
-
 logger = logging.getLogger(__name__)
 
 
@@ -41,6 +49,7 @@ def parse_books(html: str) -> list[Book]:
     soup = BeautifulSoup(html, "html.parser")
 
     parsed_books = []
+    seen = set()
     books = soup.find_all(class_="product_pod")
 
     for book_index, book in enumerate(books, 1):
@@ -51,6 +60,7 @@ def parse_books(html: str) -> list[Book]:
                 book_index,
                 extra={"reason": "Heading was not found"},
             )
+            metadata["skipped"] += 1
             continue
 
         relative_url = heading.get("href")
@@ -60,8 +70,20 @@ def parse_books(html: str) -> list[Book]:
                 book_index,
                 extra={"reason": "Relative_url was not found"},
             )
+            metadata["skipped"] += 1
             continue
         url = urljoin(BASE_URL, relative_url)
+
+        #
+        if url in seen:
+            logger.warning(
+                "Book No. %d was not processed",
+                book_index,
+                extra={"reason": "Duplicate (already present in the data)"},
+            )
+            metadata["skipped"] += 1
+            continue
+        seen.add(url)
 
         title = heading.get("title")
         if not title:
@@ -70,6 +92,7 @@ def parse_books(html: str) -> list[Book]:
                 book_index,
                 extra={"reason": "Title was not found"},
             )
+            metadata["skipped"] += 1
             continue
         title = title.strip()
 
@@ -125,6 +148,10 @@ def parse_books(html: str) -> list[Book]:
         parsed_books.append(result)
 
         logger.info("Book No. %d has been processed", book_index)
+        if not rating or not price_amount or not price_currency or not availability:
+            metadata["incomplete"] += 1
+        else:
+            metadata["scraped"] += 1
 
     return parsed_books
 
@@ -136,11 +163,13 @@ def scrape_page(index: int, delay: int) -> tuple[str | None, int | None]:
     for attempt in range(1, DEFAULT_RETRIES + 1):
         try:
             response = requests.get(PAGE_URL_TEMPLATE % index, timeout=DEFAULT_TIMEOUT)
+            metadata["requested"] += 1
             response.raise_for_status()
 
             inner_html = response.text
 
             logger.info("[%d/%d] The page was scraped", attempt, DEFAULT_RETRIES)
+            metadata["pages"] += 1
 
             break
         except (
@@ -178,22 +207,34 @@ def pipeline(quantity: int, delay: int, gentle: bool) -> None:
 
         output.extend(parsed_books)
 
-        logger.info("Already parsed: %d/%d", len(output), quantity)
+        logger.info(
+            "Already parsed: %d/%d",
+            metadata["incomplete"] + metadata["scraped"],
+            quantity,
+        )
 
         if gentle:
             logger.info("Delay between requests: %d seconds", delay)
             time.sleep(delay)
 
+    output.sort(key=lambda x: x["title"].lower())
+
     output = output[:quantity]
 
-    if not output:
+    output = {"meta": metadata, "books": output}
+
+    if not metadata["incomplete"] and not metadata["scraped"]:
         logger.error("The program failed to parse anything")
 
         return
-    elif len(output) < quantity:
+    elif metadata["incomplete"] + metadata["scraped"] < quantity:
         logger.warning("The program cannot parse any more")
 
-    logger.info("Was parsed: %d/%d", len(output), quantity)
+    logger.info(
+        "Was parsed: %d/%d",
+        metadata["incomplete"] + metadata["scraped"],
+        quantity,
+    )
 
     with open("output.json", "w", encoding="utf-8") as file:
         json.dump(output, file, ensure_ascii=False, indent=4)
